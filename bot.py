@@ -18,7 +18,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # --------------------- CONFIG (set these as Railway Variables) ---------------------
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "0").replace(" ", "").split(",") if x]
+ADMIN_IDS = [int(x) for x in re.findall(r"\d+", os.getenv("ADMIN_IDS", ""))]
 UPI_ID = os.getenv("UPI_ID", "yourname@upi")
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@your_support")
 FORCE_CHANNEL = os.getenv("FORCE_CHANNEL", "")  # @mychannel  or private channel ID like -1001234567890
@@ -93,6 +93,7 @@ EMOJI = {
     "lock": "🔒", "ok": "✅", "no": "❌", "shop": "🛒", "orders": "📦", "help": "🆘",
     "card": "💳", "money": "💵", "key": "🔑", "wait": "⏳", "wave": "👋",
     "camera": "📸", "tag": "📌", "warn": "⚠️", "party": "🎉", "bell": "📣",
+    "back": "⬅️", "channel": "📢",
 }
 
 
@@ -101,6 +102,26 @@ def E(slot):
     eid = get_setting(f"emoji:{slot}")
     fb = EMOJI[slot]
     return f'<tg-emoji emoji-id="{eid}">{fb}</tg-emoji>' if eid else fb
+
+
+def fancy():
+    return get_setting("fancy_buttons", "on") == "on"
+
+
+def btn(b, text, slot=None, style=None, **kw):
+    """Add a button. style = primary (blue) / success (green) / danger (red).
+    If the admin set a premium emoji for `slot`, it is shown as the button icon;
+    otherwise the normal emoji is put in front of the text."""
+    extra = {}
+    label = text
+    if style and fancy():
+        extra["style"] = style
+    eid = get_setting(f"emoji:{slot}") if (slot and fancy()) else ""
+    if eid:
+        extra["icon_custom_emoji_id"] = eid
+    elif slot:
+        label = f"{EMOJI[slot]} {text}"
+    b.button(text=label, **extra, **kw)
 
 
 # ----------------------------------- FORCE JOIN -----------------------------------
@@ -126,6 +147,15 @@ def channel_ref(ch):
 
 def current_channel():
     return norm_channel(get_setting("channel", FORCE_CHANNEL))
+
+
+def static_channel_url():
+    """Channel link without calling Telegram (used for the menu button)."""
+    link = get_setting("channel_link", CHANNEL_LINK)
+    if link:
+        return link
+    ch = current_channel()
+    return f"https://t.me/{ch.lstrip('@')}" if ch.startswith("@") else ""
 
 
 async def channel_url(bot: Bot):
@@ -159,6 +189,14 @@ async def is_joined(bot: Bot, uid: int) -> bool:
         return False
 
 
+ADMIN_COMMANDS = {
+    "admin", "addproduct", "editname", "editprice", "editdesc", "delproduct", "products",
+    "addstock", "pending", "stats", "setupi", "setqr", "setchannel", "setchannellink",
+    "checkchannel", "emojis", "setemoji", "delemoji", "broadcast", "ban", "unban",
+    "announce", "fancybuttons",
+}
+
+
 class Gate(BaseMiddleware):
     """Runs before every message/button: registers user, blocks banned users, enforces channel join."""
 
@@ -171,6 +209,17 @@ class Gate(BaseMiddleware):
         db.commit()
         if is_admin(user.id):
             return await handler(event, data)
+
+        if isinstance(event, Message) and event.text and event.text.startswith("/"):
+            cmd = event.text.split()[0][1:].split("@")[0].lower()
+            if cmd in ADMIN_COMMANDS:
+                await event.answer(
+                    f"⛔ You are not an admin.\nYour Telegram ID is: <code>{user.id}</code>\n\n"
+                    "Put this number in Railway → Variables → ADMIN_IDS, then redeploy."
+                )
+                return
+            if cmd == "myid":
+                return await handler(event, data)
 
         row = db.execute("SELECT banned FROM users WHERE id=?", (user.id,)).fetchone()
         if row and row["banned"]:
@@ -187,8 +236,8 @@ class Gate(BaseMiddleware):
             b = InlineKeyboardBuilder()
             url = await channel_url(data["bot"])
             if url:
-                b.button(text="📢 Join Channel", url=url)
-            b.button(text="✅ I've Joined", callback_data="verify")
+                btn(b, "Join Channel", "channel", "primary", url=url)
+            btn(b, "I've Joined", "ok", "success", callback_data="verify")
             b.adjust(1)
             text = f"{E('lock')} You must join our channel to use this bot.\n\nJoin, then tap “I've Joined”."
             if isinstance(event, CallbackQuery):
@@ -207,16 +256,21 @@ router.callback_query.outer_middleware(Gate())
 # ------------------------------------ HELPERS -------------------------------------
 def main_menu():
     b = InlineKeyboardBuilder()
-    b.button(text="🛒 Shop", callback_data="shop")
-    b.button(text="📦 My Orders", callback_data="orders")
-    b.button(text="🆘 Support", callback_data="support")
-    b.adjust(2, 1)
+    btn(b, "Shop", "shop", "primary", callback_data="shop")
+    btn(b, "My Orders", "orders", callback_data="orders")
+    btn(b, "Support", "help", callback_data="support")
+    rows = [2, 1]
+    cu = static_channel_url()
+    if cu:
+        btn(b, "Updates Channel", "channel", url=cu)
+        rows.append(1)
+    b.adjust(*rows)
     return b.as_markup()
 
 
 def back_kb(target="menu"):
     b = InlineKeyboardBuilder()
-    b.button(text="⬅️ Back", callback_data=target)
+    btn(b, "Back", "back", callback_data=target)
     return b.as_markup()
 
 
@@ -238,14 +292,42 @@ class Pay(StatesGroup):
     utr = State()
 
 
+def product_view(pid):
+    p = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+    if not p:
+        return None, None
+    qty = stock_count(pid)
+    b = InlineKeyboardBuilder()
+    if qty > 0:
+        btn(b, "Buy now", "card", "success", callback_data=f"buy:{pid}")
+    btn(b, "Back", "back", callback_data="shop")
+    b.adjust(1)
+    text = (
+        f"{E('tag')} <b>{esc(p['name'])}</b>\n\n{esc(p['description'])}\n\n"
+        f"{E('money')} Price: ₹{p['price']:g}\n{E('orders')} In stock: {qty}"
+    )
+    return text, b.as_markup()
+
+
 @router.message(CommandStart())
-async def start(m: Message, state: FSMContext):
+async def start(m: Message, state: FSMContext, command: CommandObject):
     await state.clear()
+    arg = (command.args or "").strip()
+    if arg.startswith("p") and arg[1:].isdigit():  # deep link from channel post
+        text, kb = product_view(int(arg[1:]))
+        if text:
+            return await m.answer(text, reply_markup=kb)
     await m.answer(
         f"{E('wave')} Welcome {esc(m.from_user.first_name)}!\n\n"
         "Browse products, pay via UPI, and get your item delivered here.",
         reply_markup=main_menu(),
     )
+
+
+@router.message(Command("myid"))
+async def myid(m: Message):
+    role = "ADMIN ✅" if is_admin(m.from_user.id) else "not an admin"
+    await m.answer(f"Your Telegram ID: <code>{m.from_user.id}</code>\nStatus: {role}")
 
 
 @router.message(Command("cancel"))
@@ -286,7 +368,7 @@ async def shop(cb: CallbackQuery, state: FSMContext):
     b = InlineKeyboardBuilder()
     for r in rows:
         b.button(text=f"{r['name']} - ₹{r['price']:g} ({stock_count(r['id'])} left)", callback_data=f"prod:{r['id']}")
-    b.button(text="⬅️ Back", callback_data="menu")
+    btn(b, "Back", "back", callback_data="menu")
     b.adjust(1)
     await show(cb, f"{E('shop')} Choose a product:", b.as_markup())
     await cb.answer()
@@ -294,22 +376,10 @@ async def shop(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("prod:"))
 async def product(cb: CallbackQuery):
-    pid = int(cb.data.split(":")[1])
-    p = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
-    if not p:
+    text, kb = product_view(int(cb.data.split(":")[1]))
+    if not text:
         return await cb.answer("Product not found", show_alert=True)
-    qty = stock_count(pid)
-    b = InlineKeyboardBuilder()
-    if qty > 0:
-        b.button(text="💳 Buy now", callback_data=f"buy:{pid}")
-    b.button(text="⬅️ Back", callback_data="shop")
-    b.adjust(1)
-    await show(
-        cb,
-        f"{E('tag')} <b>{esc(p['name'])}</b>\n\n{esc(p['description'])}\n\n"
-        f"{E('money')} Price: ₹{p['price']:g}\n{E('orders')} In stock: {qty}",
-        b.as_markup(),
-    )
+    await show(cb, text, kb)
     await cb.answer()
 
 
@@ -321,8 +391,8 @@ async def buy(cb: CallbackQuery, state: FSMContext):
         return await cb.answer("Out of stock!", show_alert=True)
     await state.clear()
     b = InlineKeyboardBuilder()
-    b.button(text="✅ I have paid", callback_data=f"paid:{pid}")
-    b.button(text="⬅️ Cancel", callback_data="shop")
+    btn(b, "I have paid", "ok", "success", callback_data=f"paid:{pid}")
+    btn(b, "Cancel", "no", "danger", callback_data="shop")
     b.adjust(1)
     text = (
         f"{E('card')} <b>Payment for: {esc(p['name'])}</b>\n\n"
@@ -443,8 +513,8 @@ def order_caption(o):
 
 def decision_kb(oid):
     b = InlineKeyboardBuilder()
-    b.button(text="✅ Approve", callback_data=f"oa:{oid}")
-    b.button(text="❌ Reject", callback_data=f"or:{oid}")
+    btn(b, "Approve", "ok", "success", callback_data=f"oa:{oid}")
+    btn(b, "Reject", "no", "danger", callback_data=f"or:{oid}")
     return b.as_markup()
 
 
@@ -518,7 +588,8 @@ async def admin_help(m: Message):
         "/editprice id | new price\n"
         "/editdesc id | new description\n"
         "/delproduct id\n"
-        "/products\n\n"
+        "/products\n"
+        "/announce id (post the product in your channel)\n\n"
         "<b>Stock</b> (one item per line)\n"
         "/addstock id\nitem1\nitem2\n\n"
         "<b>Orders</b>\n"
@@ -533,7 +604,8 @@ async def admin_help(m: Message):
         "<b>Premium emojis</b>\n"
         "/emojis (list slots)\n"
         "/setemoji slot 🔥 (use a premium emoji)\n"
-        "/delemoji slot (or all)\n\n"
+        "/delemoji slot (or all)\n"
+        "/fancybuttons on|off (coloured buttons + icons)\n\n"
         "<b>Users</b>\n"
         "/broadcast message\n"
         "/ban user_id   /unban user_id"
@@ -748,6 +820,52 @@ async def checkchannel(m: Message):
     await m.answer("\n".join(lines))
 
 
+@router.message(Command("fancybuttons"))
+async def fancybuttons(m: Message, command: CommandObject):
+    if not admin_only(m):
+        return
+    arg = (command.args or "").strip().lower()
+    if arg not in ("on", "off"):
+        return await m.answer(f"Usage: /fancybuttons on|off   (now: {get_setting('fancy_buttons', 'on')})")
+    set_setting("fancy_buttons", arg)
+    await m.answer(f"✅ Coloured buttons and icons: {arg}")
+
+
+@router.message(Command("announce"))
+async def announce(m: Message, command: CommandObject):
+    if not admin_only(m):
+        return
+    try:
+        pid = int(command.args)
+    except Exception:
+        return await m.answer("Usage: /announce product_id")
+    p = db.execute("SELECT * FROM products WHERE id=?", (pid,)).fetchone()
+    if not p:
+        return await m.answer("Product not found.")
+    ch = current_channel()
+    if not ch:
+        return await m.answer("No channel set. Use /setchannel first.")
+    me = await m.bot.me()
+    status = "Available" if stock_count(pid) else "Out of stock"
+    text = (
+        "🆕 <b>New Service Available</b>\n\n"
+        f"🏷 <b>Service:</b> {esc(p['name'])}\n"
+        f"📝 <b>Description:</b> {esc(p['description'])}\n"
+        f"💰 <b>Pricing:</b> ₹{p['price']:g}\n"
+        f"📦 <b>Status:</b> {status}\n\n"
+        "📌 <b>Open this service:</b>"
+    )
+    b = InlineKeyboardBuilder()
+    # plain emoji + colour only: Telegram does not allow custom emoji from bots in channels
+    b.button(text="🛒 Open Service", url=f"https://t.me/{me.username}?start=p{pid}",
+             **({"style": "success"} if fancy() else {}))
+    try:
+        await m.bot.send_message(channel_ref(ch), text, reply_markup=b.as_markup())
+        await m.answer("✅ Posted in the channel.")
+    except Exception as e:
+        await m.answer(f"❌ Could not post: {esc(e)}\nMake the bot a channel admin with “Post messages” permission.")
+
+
 # ---- premium emojis ----
 @router.message(Command("emojis"))
 async def emojis(m: Message):
@@ -773,7 +891,12 @@ async def setemoji(m: Message, command: CommandObject):
         )
     set_setting(f"emoji:{slot}", ents[0].custom_emoji_id)
     try:
-        await m.answer(f"Saved for <b>{slot}</b>: {E(slot)}")
+        tb = InlineKeyboardBuilder()
+        btn(tb, "Button test", slot, "primary", callback_data="menu")
+        await m.answer(
+            f"Saved for <b>{slot}</b>: {E(slot)}\nThe button below should show it as its icon:",
+            reply_markup=tb.as_markup(),
+        )
     except Exception as e:
         del_setting(f"emoji:{slot}")
         await m.answer(
@@ -846,6 +969,9 @@ async def broadcast(m: Message):
 async def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN is not set.")
+    logging.info("Admin IDs loaded: %s", ADMIN_IDS)
+    if not ADMIN_IDS:
+        logging.warning("ADMIN_IDS is empty! Set it in Railway Variables.")
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
