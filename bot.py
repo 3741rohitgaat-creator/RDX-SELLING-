@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 import re
@@ -6,6 +7,8 @@ import sqlite3
 from datetime import datetime
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -18,8 +21,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "0").replace(" ", "").split(",") if x]
 UPI_ID = os.getenv("UPI_ID", "yourname@upi")
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@your_support")
-FORCE_CHANNEL = os.getenv("FORCE_CHANNEL", "")  # e.g. @mychannel  (or -100123... for private)
-CHANNEL_LINK = os.getenv("CHANNEL_LINK", "")  # needed only for private channels
+FORCE_CHANNEL = os.getenv("FORCE_CHANNEL", "")  # @mychannel  or private channel ID like -1001234567890
+CHANNEL_LINK = os.getenv("CHANNEL_LINK", "")  # invite link, e.g. https://t.me/+AbCdEf (best for private)
 DB_PATH = os.getenv("DB_PATH", "shop.db")  # on Railway use /data/shop.db with a Volume
 # ------------------------------------------------------------------------------------
 
@@ -58,6 +61,11 @@ def is_admin(uid):
     return uid in ADMIN_IDS
 
 
+def esc(s):
+    """Escape text for Telegram HTML mode."""
+    return html.escape(str(s if s is not None else ""), quote=False)
+
+
 def get_setting(key, default=""):
     r = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
     return r["value"] if r else default
@@ -68,23 +76,47 @@ def set_setting(key, value):
     db.commit()
 
 
+def del_setting(key):
+    db.execute("DELETE FROM settings WHERE key=?", (key,))
+    db.commit()
+
+
 def stock_count(pid):
     return db.execute(
         "SELECT COUNT(*) c FROM stock WHERE product_id=? AND status='available'", (pid,)
     ).fetchone()["c"]
 
 
+# --------------------------------- PREMIUM EMOJIS ---------------------------------
+# slot -> normal emoji shown when no premium emoji is set (or user has no Premium)
+EMOJI = {
+    "lock": "🔒", "ok": "✅", "no": "❌", "shop": "🛒", "orders": "📦", "help": "🆘",
+    "card": "💳", "money": "💵", "key": "🔑", "wait": "⏳", "wave": "👋",
+    "camera": "📸", "tag": "📌", "warn": "⚠️", "party": "🎉", "bell": "📣",
+}
+
+
+def E(slot):
+    """Return the premium emoji for a slot if the admin set one, else the normal emoji."""
+    eid = get_setting(f"emoji:{slot}")
+    fb = EMOJI[slot]
+    return f'<tg-emoji emoji-id="{eid}">{fb}</tg-emoji>' if eid else fb
+
+
 # ----------------------------------- FORCE JOIN -----------------------------------
 def norm_channel(ch):
-    """'mychannel' -> '@mychannel'; numeric IDs and @names are kept."""
+    """Accepts @name, name, t.me link, or numeric ID (with or without -100)."""
     ch = (ch or "").strip()
     if not ch:
         return ""
-    if ch.startswith("https://t.me/") or ch.startswith("http://t.me/"):
+    if "t.me/+" in ch or "joinchat" in ch:
+        return ""  # invite links can't be used to check membership; use the numeric ID
+    if "t.me/" in ch:
         ch = "@" + ch.rstrip("/").split("/")[-1]
-    if ch.lstrip("-").isdigit() or ch.startswith("@"):
-        return ch
-    return "@" + ch
+    if ch.lstrip("-").isdigit():
+        digits = ch.lstrip("-")
+        return ch if ch.startswith("-100") else "-100" + digits
+    return ch if ch.startswith("@") else "@" + ch
 
 
 def channel_ref(ch):
@@ -92,15 +124,18 @@ def channel_ref(ch):
     return int(ch) if ch.lstrip("-").isdigit() else ch
 
 
+def current_channel():
+    return norm_channel(get_setting("channel", FORCE_CHANNEL))
+
+
 async def channel_url(bot: Bot):
     link = get_setting("channel_link", CHANNEL_LINK)
     if link:
         return link
-    ch = norm_channel(get_setting("channel", FORCE_CHANNEL))
+    ch = current_channel()
     if ch.startswith("@"):
         return f"https://t.me/{ch.lstrip('@')}"
-    # private channel: ask Telegram for a link (bot must be admin in the channel)
-    try:
+    try:  # private channel: ask Telegram (bot must be admin with invite permission)
         chat = await bot.get_chat(channel_ref(ch))
         if chat.username:
             return f"https://t.me/{chat.username}"
@@ -113,14 +148,14 @@ async def channel_url(bot: Bot):
 
 
 async def is_joined(bot: Bot, uid: int) -> bool:
-    ch = get_setting("channel", FORCE_CHANNEL)
+    ch = current_channel()
     if not ch:
         return True
     try:
         m = await bot.get_chat_member(channel_ref(ch), uid)
         return m.status in ("member", "administrator", "creator")
     except Exception as e:
-        logging.warning("Join check failed (is the bot admin in the channel?): %s", e)
+        logging.warning("Join check failed (is the bot ADMIN in the channel? right ID?): %s", e)
         return False
 
 
@@ -155,7 +190,7 @@ class Gate(BaseMiddleware):
                 b.button(text="📢 Join Channel", url=url)
             b.button(text="✅ I've Joined", callback_data="verify")
             b.adjust(1)
-            text = "🔒 You must join our channel to use this bot.\n\nJoin, then tap “I've Joined”."
+            text = f"{E('lock')} You must join our channel to use this bot.\n\nJoin, then tap “I've Joined”."
             if isinstance(event, CallbackQuery):
                 await event.message.answer(text, reply_markup=b.as_markup())
                 await event.answer()
@@ -169,7 +204,7 @@ router.message.outer_middleware(Gate())
 router.callback_query.outer_middleware(Gate())
 
 
-# ------------------------------------ KEYBOARDS -----------------------------------
+# ------------------------------------ HELPERS -------------------------------------
 def main_menu():
     b = InlineKeyboardBuilder()
     b.button(text="🛒 Shop", callback_data="shop")
@@ -185,23 +220,32 @@ def back_kb(target="menu"):
     return b.as_markup()
 
 
+async def show(cb: CallbackQuery, text: str, kb=None):
+    """Edit the message; if it can't be edited (e.g. it's a photo), delete and resend."""
+    try:
+        await cb.message.edit_text(text, reply_markup=kb)
+    except Exception:
+        try:
+            await cb.message.delete()
+        except Exception:
+            pass
+        await cb.message.answer(text, reply_markup=kb)
+
+
 # ------------------------------------- USER SIDE ----------------------------------
 class Pay(StatesGroup):
     proof = State()
     utr = State()
 
 
-async def show_menu(m: Message, name: str):
-    await m.answer(
-        f"👋 Welcome {name}!\n\nBrowse products, pay via UPI, and get your item delivered here.",
-        reply_markup=main_menu(),
-    )
-
-
 @router.message(CommandStart())
 async def start(m: Message, state: FSMContext):
     await state.clear()
-    await show_menu(m, m.from_user.first_name)
+    await m.answer(
+        f"{E('wave')} Welcome {esc(m.from_user.first_name)}!\n\n"
+        "Browse products, pay via UPI, and get your item delivered here.",
+        reply_markup=main_menu(),
+    )
 
 
 @router.message(Command("cancel"))
@@ -213,7 +257,7 @@ async def cancel(m: Message, state: FSMContext):
 @router.callback_query(F.data == "verify")
 async def verify(cb: CallbackQuery):
     if await is_joined(cb.bot, cb.from_user.id):
-        await cb.message.edit_text("✅ Verified! Welcome.", reply_markup=main_menu())
+        await show(cb, f"{E('ok')} Verified! Welcome.", main_menu())
         await cb.answer()
     else:
         await cb.answer("You haven't joined the channel yet.", show_alert=True)
@@ -222,13 +266,13 @@ async def verify(cb: CallbackQuery):
 @router.callback_query(F.data == "menu")
 async def menu(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    await cb.message.edit_text("Main menu:", reply_markup=main_menu())
+    await show(cb, "Main menu:", main_menu())
     await cb.answer()
 
 
 @router.callback_query(F.data == "support")
 async def support(cb: CallbackQuery):
-    await cb.message.edit_text(f"Need help? Contact {SUPPORT_USERNAME}", reply_markup=back_kb())
+    await show(cb, f"{E('help')} Need help? Contact {esc(SUPPORT_USERNAME)}", back_kb())
     await cb.answer()
 
 
@@ -237,14 +281,14 @@ async def shop(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     rows = db.execute("SELECT id, name, price FROM products").fetchall()
     if not rows:
-        await cb.message.edit_text("No products available yet.", reply_markup=back_kb())
+        await show(cb, "No products available yet.", back_kb())
         return await cb.answer()
     b = InlineKeyboardBuilder()
     for r in rows:
         b.button(text=f"{r['name']} - ₹{r['price']:g} ({stock_count(r['id'])} left)", callback_data=f"prod:{r['id']}")
     b.button(text="⬅️ Back", callback_data="menu")
     b.adjust(1)
-    await cb.message.edit_text("🛒 Choose a product:", reply_markup=b.as_markup())
+    await show(cb, f"{E('shop')} Choose a product:", b.as_markup())
     await cb.answer()
 
 
@@ -260,9 +304,11 @@ async def product(cb: CallbackQuery):
         b.button(text="💳 Buy now", callback_data=f"buy:{pid}")
     b.button(text="⬅️ Back", callback_data="shop")
     b.adjust(1)
-    await cb.message.edit_text(
-        f"📌 {p['name']}\n\n{p['description'] or ''}\n\n💵 Price: ₹{p['price']:g}\n📦 In stock: {qty}",
-        reply_markup=b.as_markup(),
+    await show(
+        cb,
+        f"{E('tag')} <b>{esc(p['name'])}</b>\n\n{esc(p['description'])}\n\n"
+        f"{E('money')} Price: ₹{p['price']:g}\n{E('orders')} In stock: {qty}",
+        b.as_markup(),
     )
     await cb.answer()
 
@@ -279,9 +325,9 @@ async def buy(cb: CallbackQuery, state: FSMContext):
     b.button(text="⬅️ Cancel", callback_data="shop")
     b.adjust(1)
     text = (
-        f"💳 Payment for: {p['name']}\n\n"
-        f"Pay EXACTLY ₹{p['price']:g} to this UPI ID:\n{get_setting('upi', UPI_ID)}\n\n"
-        "⚠️ Pay the exact amount. After paying, tap “I have paid”, then send your "
+        f"{E('card')} <b>Payment for: {esc(p['name'])}</b>\n\n"
+        f"Pay EXACTLY <b>₹{p['price']:g}</b> to this UPI ID:\n<code>{esc(get_setting('upi', UPI_ID))}</code>\n\n"
+        f"{E('warn')} Pay the exact amount. After paying, tap “I have paid”, then send your "
         "payment screenshot and the 12-digit UTR / UPI Ref number."
     )
     qr = get_setting("qr_file_id")
@@ -290,7 +336,10 @@ async def buy(cb: CallbackQuery, state: FSMContext):
     except Exception:
         pass
     if qr:
-        await cb.message.answer_photo(qr, caption=text, reply_markup=b.as_markup())
+        try:
+            await cb.message.answer_photo(qr, caption=text, reply_markup=b.as_markup())
+        except Exception:
+            await cb.message.answer(text, reply_markup=b.as_markup())
     else:
         await cb.message.answer(text, reply_markup=b.as_markup())
     await cb.answer()
@@ -303,7 +352,7 @@ async def paid(cb: CallbackQuery, state: FSMContext):
         return await cb.answer("Sorry, this product just went out of stock.", show_alert=True)
     await state.set_state(Pay.proof)
     await state.update_data(pid=pid)
-    await cb.message.answer("📸 Send your payment screenshot now.\n\n/cancel to stop.")
+    await cb.message.answer(f"{E('camera')} Send your payment screenshot now.\n\n/cancel to stop.")
     await cb.answer()
 
 
@@ -311,7 +360,7 @@ async def paid(cb: CallbackQuery, state: FSMContext):
 async def got_proof(m: Message, state: FSMContext):
     await state.update_data(proof=m.photo[-1].file_id)
     await state.set_state(Pay.utr)
-    await m.answer("✅ Screenshot received.\n\nNow send the 12-digit UTR / UPI Ref number from the payment.")
+    await m.answer(f"{E('ok')} Screenshot received.\n\nNow send the 12-digit UTR / UPI Ref number from the payment.")
 
 
 @router.message(Pay.proof)
@@ -334,7 +383,7 @@ async def got_utr(m: Message, state: FSMContext):
     ).fetchone()
     if not p or not item:
         await state.clear()
-        return await m.answer(f"Sorry, this product went out of stock. Contact {SUPPORT_USERNAME} for help.")
+        return await m.answer(f"Sorry, this product went out of stock. Contact {esc(SUPPORT_USERNAME)} for help.")
 
     # reserve the item so two buyers can't get the same one
     db.execute("UPDATE stock SET status='reserved' WHERE id=?", (item["id"],))
@@ -347,7 +396,7 @@ async def got_utr(m: Message, state: FSMContext):
     await state.clear()
     await send_to_admins(m.bot, cur.lastrowid)
     await m.answer(
-        f"⏳ Payment submitted! Order #{cur.lastrowid}\n\nAn admin will verify it shortly. "
+        f"{E('wait')} Payment submitted! Order #{cur.lastrowid}\n\nAn admin will verify it shortly. "
         "You'll receive your product here once approved.",
         reply_markup=main_menu(),
     )
@@ -361,18 +410,22 @@ async def need_utr(m: Message):
 @router.callback_query(F.data == "orders")
 async def orders(cb: CallbackQuery):
     rows = db.execute("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10", (cb.from_user.id,)).fetchall()
-    icons = {"pending": "⏳ Pending", "approved": "✅ Completed", "rejected": "❌ Rejected"}
+    status_text = {
+        "pending": f"{E('wait')} Pending",
+        "approved": f"{E('ok')} Completed",
+        "rejected": f"{E('no')} Rejected",
+    }
     if not rows:
         text = "You have no orders yet."
     else:
         parts = []
         for r in rows:
-            line = f"#{r['id']} • {r['product_name']} • ₹{r['price']:g} • {icons.get(r['status'], r['status'])}"
+            line = f"#{r['id']} • {esc(r['product_name'])} • ₹{r['price']:g} • {status_text.get(r['status'], r['status'])}"
             if r["status"] == "approved":
-                line += f"\n🔑 {r['content']}"
+                line += f"\n{E('key')} <code>{esc(r['content'])}</code>"
             parts.append(line)
-        text = "📦 Your orders:\n\n" + "\n\n".join(parts)
-    await cb.message.edit_text(text[:4000], reply_markup=back_kb())
+        text = f"{E('orders')} Your orders:\n\n" + "\n\n".join(parts)
+    await show(cb, text[:4000], back_kb())
     await cb.answer()
 
 
@@ -380,10 +433,10 @@ async def orders(cb: CallbackQuery):
 def order_caption(o):
     return (
         f"🧾 Order #{o['id']}\n"
-        f"User: {o['user_id']} (@{o['username']})\n"
-        f"Product: {o['product_name']}\n"
+        f"User: {o['user_id']} (@{esc(o['username'])})\n"
+        f"Product: {esc(o['product_name'])}\n"
         f"Amount: ₹{o['price']:g}\n"
-        f"UTR: {o['utr']}\n"
+        f"UTR: <code>{esc(o['utr'])}</code>\n"
         f"Time: {o['created']}"
     )
 
@@ -419,8 +472,10 @@ async def order_decision(cb: CallbackQuery):
         db.execute("UPDATE orders SET status='approved', content=? WHERE id=?", (item["content"], o["id"]))
         db.commit()
         msg = (
-            f"✅ Transaction complete!\n\nOrder #{o['id']}\n📌 {o['product_name']}\n💵 ₹{o['price']:g}\n\n"
-            f"🔑 Your product:\n{item['content']}\n\nThank you for your purchase!"
+            f"{E('ok')} <b>Transaction complete!</b>\n\n"
+            f"Order #{o['id']}\n{E('tag')} {esc(o['product_name'])}\n{E('money')} ₹{o['price']:g}\n\n"
+            f"{E('key')} Your product:\n<code>{esc(item['content'])}</code>\n\n"
+            f"Thank you for your purchase! {E('party')}"
         )
         label = "APPROVED ✅"
     else:
@@ -428,13 +483,15 @@ async def order_decision(cb: CallbackQuery):
         db.execute("UPDATE orders SET status='rejected' WHERE id=?", (o["id"],))
         db.commit()
         msg = (
-            f"❌ Your payment for order #{o['id']} ({o['product_name']}) could not be verified.\n"
-            f"If you think this is a mistake, contact {SUPPORT_USERNAME} with your UTR."
+            f"{E('no')} Your payment for order #{o['id']} ({esc(o['product_name'])}) could not be verified.\n"
+            f"If you think this is a mistake, contact {esc(SUPPORT_USERNAME)} with your UTR."
         )
         label = "REJECTED ❌"
 
     try:
-        await cb.message.edit_caption(caption=f"{cb.message.caption}\n\n{label} by {cb.from_user.first_name}")
+        await cb.message.edit_caption(
+            caption=f"{esc(cb.message.caption)}\n\n<b>{label}</b> by {esc(cb.from_user.first_name)}"
+        )
     except Exception:
         pass
     try:
@@ -454,26 +511,30 @@ async def admin_help(m: Message):
     if not admin_only(m):
         return
     await m.answer(
-        "🛠 ADMIN PANEL\n\n"
-        "Products:\n"
+        "🛠 <b>ADMIN PANEL</b>\n\n"
+        "<b>Products</b>\n"
         "/addproduct Name | price | description\n"
         "/editname id | new name\n"
         "/editprice id | new price\n"
         "/editdesc id | new description\n"
         "/delproduct id\n"
         "/products\n\n"
-        "Stock (one item per line):\n"
-        "/addstock id\n"
-        "item1\nitem2\n\n"
-        "Orders:\n"
-        "/pending  (resend pending orders)\n"
+        "<b>Stock</b> (one item per line)\n"
+        "/addstock id\nitem1\nitem2\n\n"
+        "<b>Orders</b>\n"
+        "/pending (resend pending orders)\n"
         "/stats\n\n"
-        "Settings:\n"
+        "<b>Settings</b>\n"
         "/setupi upi@bank\n"
         "Send a photo with caption /setqr to set the payment QR\n"
-        "/setchannel @channel  (or /setchannel off)\n"
-        "/setchannellink https://t.me/+abc  (private channels)\n\n"
-        "Users:\n"
+        "/setchannel -1001234567890 (or @channel, or off)\n"
+        "/setchannellink https://t.me/+abc\n"
+        "/checkchannel (tests the force-join setup)\n\n"
+        "<b>Premium emojis</b>\n"
+        "/emojis (list slots)\n"
+        "/setemoji slot 🔥 (use a premium emoji)\n"
+        "/delemoji slot (or all)\n\n"
+        "<b>Users</b>\n"
         "/broadcast message\n"
         "/ban user_id   /unban user_id"
     )
@@ -561,7 +622,7 @@ async def products_list(m: Message):
         return
     rows = db.execute("SELECT id, name, price FROM products").fetchall()
     await m.answer(
-        "\n".join(f"{r['id']}. {r['name']} - ₹{r['price']:g} - stock {stock_count(r['id'])}" for r in rows)
+        "\n".join(f"{r['id']}. {esc(r['name'])} - ₹{r['price']:g} - stock {stock_count(r['id'])}" for r in rows)
         or "No products."
     )
 
@@ -605,7 +666,7 @@ async def stats(m: Message):
     q = lambda sql, *a: db.execute(sql, a).fetchone()[0]
     today = datetime.now().strftime("%Y-%m-%d") + "%"
     await m.answer(
-        "📊 Stats\n\n"
+        "📊 <b>Stats</b>\n\n"
         f"Users: {q('SELECT COUNT(*) FROM users')}\n"
         f"Completed orders: {q('SELECT COUNT(*) FROM orders WHERE status=?', 'approved')}\n"
         f"Pending orders: {q('SELECT COUNT(*) FROM orders WHERE status=?', 'pending')}\n"
@@ -619,7 +680,7 @@ async def setupi(m: Message, command: CommandObject):
     if not admin_only(m) or not command.args:
         return
     set_setting("upi", command.args.strip())
-    await m.answer(f"✅ UPI ID set to {command.args.strip()}")
+    await m.answer(f"✅ UPI ID set to <code>{esc(command.args.strip())}</code>")
 
 
 @router.message(F.photo, F.caption.startswith("/setqr"))
@@ -633,11 +694,16 @@ async def setqr(m: Message):
 @router.message(Command("setchannel"))
 async def setchannel(m: Message, command: CommandObject):
     if not admin_only(m) or not command.args:
-        return await m.answer("Usage: /setchannel @channel  or  /setchannel off")
+        return await m.answer("Usage: /setchannel -1001234567890   or   /setchannel @channel   or   /setchannel off")
     val = command.args.strip()
-    set_setting("channel", "" if val.lower() == "off" else norm_channel(val))
-    await m.answer("✅ Force-join turned off." if val.lower() == "off" else
-                   f"✅ Force-join channel set to {val}\nMake sure the bot is an ADMIN in that channel.")
+    if val.lower() == "off":
+        set_setting("channel", "")
+        return await m.answer("✅ Force-join turned off.")
+    set_setting("channel", norm_channel(val))
+    await m.answer(
+        f"✅ Force-join channel set to <code>{esc(norm_channel(val))}</code>\n"
+        "Make the bot an ADMIN in that channel, then run /checkchannel."
+    )
 
 
 @router.message(Command("setchannellink"))
@@ -648,6 +714,90 @@ async def setchannellink(m: Message, command: CommandObject):
     await m.answer("✅ Channel link saved.")
 
 
+@router.message(Command("checkchannel"))
+async def checkchannel(m: Message):
+    if not admin_only(m):
+        return
+    ch = current_channel()
+    if not ch:
+        return await m.answer("❌ No channel is set. Use /setchannel or the FORCE_CHANNEL variable.")
+    ref = channel_ref(ch)
+    lines = [f"Channel setting: <code>{esc(ch)}</code>"]
+    try:
+        chat = await m.bot.get_chat(ref)
+        lines.append(f"✅ Channel found: {esc(chat.title)}")
+    except Exception as e:
+        lines.append(f"❌ Cannot find the channel: {esc(e)}\n   → The ID is wrong, or the bot was never added to the channel.")
+        return await m.answer("\n".join(lines))
+    try:
+        me = await m.bot.me()
+        mem = await m.bot.get_chat_member(ref, me.id)
+        if mem.status in ("administrator", "creator"):
+            lines.append("✅ Bot is an admin in the channel.")
+        else:
+            lines.append(f"❌ Bot status is “{mem.status}”. Make the bot an ADMIN of the channel.")
+    except Exception as e:
+        lines.append(f"❌ Cannot read the bot's role: {esc(e)}")
+    try:
+        mem = await m.bot.get_chat_member(ref, m.from_user.id)
+        lines.append(f"✅ Membership check works (your status: {mem.status}).")
+    except Exception as e:
+        lines.append(f"❌ Membership check failed: {esc(e)}")
+    url = await channel_url(m.bot)
+    lines.append(f"{'✅' if url else '❌'} Join link: {esc(url) if url else 'none (set /setchannellink https://t.me/+...)'}")
+    await m.answer("\n".join(lines))
+
+
+# ---- premium emojis ----
+@router.message(Command("emojis"))
+async def emojis(m: Message):
+    if not admin_only(m):
+        return
+    rows = [f"{'✅' if get_setting('emoji:' + k) else '▫️'} {k}  {v}" for k, v in EMOJI.items()]
+    await m.answer(
+        "Premium emoji slots (✅ = custom set):\n\n" + "\n".join(rows) +
+        "\n\nSet one: /setemoji lock 🔒  (send it using a PREMIUM emoji)\nRemove: /delemoji lock  or  /delemoji all"
+    )
+
+
+@router.message(Command("setemoji"))
+async def setemoji(m: Message, command: CommandObject):
+    if not admin_only(m):
+        return
+    slot = (command.args or "").split()[0] if command.args else ""
+    ents = [e for e in (m.entities or []) if e.type == "custom_emoji"]
+    if slot not in EMOJI or not ents:
+        return await m.answer(
+            "Usage: /setemoji slot <premium emoji>\nExample: /setemoji ok ✅ (with a premium emoji)\n"
+            "Slots: " + ", ".join(EMOJI)
+        )
+    set_setting(f"emoji:{slot}", ents[0].custom_emoji_id)
+    try:
+        await m.answer(f"Saved for <b>{slot}</b>: {E(slot)}")
+    except Exception as e:
+        del_setting(f"emoji:{slot}")
+        await m.answer(
+            "❌ Telegram refused this emoji, so I removed it.\n"
+            "The bot owner's account must have Telegram Premium.\n" + esc(e)
+        )
+
+
+@router.message(Command("delemoji"))
+async def delemoji(m: Message, command: CommandObject):
+    if not admin_only(m):
+        return
+    arg = (command.args or "").strip()
+    if arg == "all":
+        db.execute("DELETE FROM settings WHERE key LIKE 'emoji:%'")
+        db.commit()
+        return await m.answer("✅ All premium emojis removed.")
+    if arg in EMOJI:
+        del_setting(f"emoji:{arg}")
+        return await m.answer(f"✅ Removed {arg}.")
+    await m.answer("Usage: /delemoji slot  or  /delemoji all")
+
+
+# ---- users ----
 @router.message(Command("ban"))
 async def ban(m: Message, command: CommandObject):
     if not admin_only(m):
@@ -673,14 +823,18 @@ async def unban(m: Message, command: CommandObject):
 
 
 @router.message(Command("broadcast"))
-async def broadcast(m: Message, command: CommandObject):
-    if not admin_only(m) or not command.args:
+async def broadcast(m: Message):
+    if not admin_only(m):
+        return
+    # html_text keeps formatting and premium emojis the admin typed
+    text = re.sub(r"^/broadcast(@\w+)?\s*", "", m.html_text or "")
+    if not text.strip():
         return await m.answer("Usage: /broadcast your message")
     ids = [r["id"] for r in db.execute("SELECT id FROM users WHERE banned=0").fetchall()]
     ok = 0
     for uid in ids:
         try:
-            await m.bot.send_message(uid, command.args)
+            await m.bot.send_message(uid, text)
             ok += 1
         except Exception:
             pass
@@ -692,7 +846,7 @@ async def broadcast(m: Message, command: CommandObject):
 async def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN is not set.")
-    bot = Bot(BOT_TOKEN)
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
     await bot.delete_webhook(drop_pending_updates=True)
